@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -316,9 +318,9 @@ func TestServer_handleGet_refreshDisabled(t *testing.T) {
 	})
 }
 
-// TestServer_handleGet_refreshHTTPError verifies that a failing refresh request falls
-// back to a not-found miss without corrupting the stored token, and that because the
-// refresh token was still valid, the response carries a security warning for the user.
+// TestServer_handleGet_refreshHTTPError verifies that a GitHub HTTP error during a refresh
+// falls back to a not-found miss without corrupting the stored token, and that it is not
+// reported as a security incident: a 5xx says nothing about the refresh token itself.
 func TestServer_handleGet_refreshHTTPError(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -329,11 +331,8 @@ func TestServer_handleGet_refreshHTTPError(t *testing.T) {
 		seedExpiredWithRefresh(t, c, clientID, time.Now().Add(24*time.Hour))
 
 		got := c.handleGet(t.Context(), &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
-		if got.Error != agentapi.RespNotFound {
-			t.Fatalf("refresh HTTP error must be a not-found miss, got error %q", got.Error)
-		}
-		if got.Warning == "" {
-			t.Fatal("a still-valid refresh token that failed to refresh must set an incident Warning")
+		if diff := cmp.Diff(&agentapi.Response{Error: agentapi.RespNotFound}, got); diff != "" {
+			t.Fatalf("refresh HTTP error (-want +got):\n%s", diff)
 		}
 		if !rt.called {
 			t.Fatal("the refresh endpoint should have been called")
@@ -403,11 +402,11 @@ func TestServer_handleGet_concurrentRefresh(t *testing.T) {
 	})
 }
 
-// TestServer_handleGet_concurrentRefreshFailure verifies that when a refresh fails, the
-// GETs queued behind it do not retry the same refresh token: the token endpoint is called
-// once, and every GET falls back with the incident warning, so the signal reaches every
-// client. The endpoint stalls before failing, standing in for a timeout, so the other
-// GETs queue up on the refresh lock.
+// TestServer_handleGet_concurrentRefreshFailure verifies that when a refresh fails with a
+// GitHub error, the GETs queued behind it do not retry the same refresh token: the token
+// endpoint is called once, and every GET falls back without an incident warning, because a
+// 5xx is not evidence about the refresh token. The endpoint stalls before failing, standing
+// in for a timeout, so the other GETs queue up on the refresh lock.
 func TestServer_handleGet_concurrentRefreshFailure(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -435,6 +434,46 @@ func TestServer_handleGet_concurrentRefreshFailure(t *testing.T) {
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("the refresh endpoint was called %d times, want 1", got)
 		}
+		want := &agentapi.Response{Error: agentapi.RespNotFound}
+		for i, resp := range resps {
+			if diff := cmp.Diff(want, resp); diff != "" {
+				t.Fatalf("GET %d (-want +got):\n%s", i, diff)
+			}
+		}
+	})
+}
+
+// TestServer_handleGet_concurrentRefreshIncident verifies that a refresh token GitHub
+// rejects (HTTP 200 with "error":"bad_refresh_token") is still an incident: the GET whose
+// refresh failed and every GET queued behind it fall back with the incident warning, and
+// the token endpoint is called once.
+func TestServer_handleGet_concurrentRefreshIncident(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newUnlockedServer(t)
+		const clientID = "Iv1.concurrentincident"
+		seedExpiredWithRefresh(t, c, clientID, time.Now().Add(24*time.Hour))
+
+		var calls atomic.Int32
+		setClientTransport(c, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			time.Sleep(time.Second)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"error":"bad_refresh_token"}`)), Header: make(http.Header)}, nil
+		}))
+
+		const n = 5
+		resps := make([]*agentapi.Response, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				resps[i] = c.handleGet(t.Context(), &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
+			})
+		}
+		wg.Wait()
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("the refresh endpoint was called %d times, want 1", got)
+		}
 		want := &agentapi.Response{Error: agentapi.RespNotFound, Warning: incidentWarning(clientID)}
 		for i, resp := range resps {
 			if diff := cmp.Diff(want, resp); diff != "" {
@@ -446,7 +485,8 @@ func TestServer_handleGet_concurrentRefreshFailure(t *testing.T) {
 
 // TestServer_handleGet_refreshRetriedByLaterGET verifies that only the GETs queued behind
 // a failed refresh skip it: a GET that starts after the failure tries the refresh token
-// again, so a transient failure does not keep refresh off for that app.
+// again, so a transient failure does not keep refresh off for that app. A transient
+// failure is not an incident, so neither GET carries a warning.
 func TestServer_handleGet_refreshRetriedByLaterGET(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -459,19 +499,110 @@ func TestServer_handleGet_refreshRetriedByLaterGET(t *testing.T) {
 			return c.handleGet(t.Context(), &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
 		}
 
-		if resp := get(); !rt.called || resp.Warning == "" {
-			t.Fatalf("first GET: called=%v warning=%q, want a failed refresh with the warning", rt.called, resp.Warning)
+		if resp := get(); !rt.called || resp.Warning != "" {
+			t.Fatalf("first GET: called=%v warning=%q, want a failed refresh with no warning", rt.called, resp.Warning)
 		}
 		rt.called = false
-		if resp := get(); !rt.called || resp.Warning == "" {
-			t.Fatalf("later GET: called=%v warning=%q, want a retry with the warning", rt.called, resp.Warning)
+		if resp := get(); !rt.called || resp.Warning != "" {
+			t.Fatalf("later GET: called=%v warning=%q, want a retry with no warning", rt.called, resp.Warning)
+		}
+	})
+}
+
+// TestServer_handleGet_refreshOtherOAuthError verifies that a refresh GitHub answers with
+// an OAuth error other than bad_refresh_token is a plain failure: the GET falls back to a
+// not-found miss without an incident warning.
+func TestServer_handleGet_refreshOtherOAuthError(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newUnlockedServer(t)
+		rt := &refreshRoundTripper{status: http.StatusOK, body: `{"error":"invalid_request"}`}
+		setClientTransport(c, rt)
+		const clientID = "Iv1.otheroauth"
+		seedExpiredWithRefresh(t, c, clientID, time.Now().Add(24*time.Hour))
+
+		got := c.handleGet(t.Context(), &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
+		if diff := cmp.Diff(&agentapi.Response{Error: agentapi.RespNotFound}, got); diff != "" {
+			t.Fatalf("refresh with another OAuth error (-want +got):\n%s", diff)
+		}
+		if !rt.called {
+			t.Fatal("the refresh endpoint should have been called")
+		}
+	})
+}
+
+// TestServer_handleGet_refreshTransportError verifies that a transport failure (no HTTP
+// response at all, e.g. a timeout or a DNS failure) is a plain failure: the GET falls back
+// to a not-found miss without an incident warning.
+func TestServer_handleGet_refreshTransportError(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newUnlockedServer(t)
+		var calls atomic.Int32
+		setClientTransport(c, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("dial tcp: i/o timeout")
+		}))
+		const clientID = "Iv1.transporterr"
+		seedExpiredWithRefresh(t, c, clientID, time.Now().Add(24*time.Hour))
+
+		got := c.handleGet(t.Context(), &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
+		if diff := cmp.Diff(&agentapi.Response{Error: agentapi.RespNotFound}, got); diff != "" {
+			t.Fatalf("refresh transport error (-want +got):\n%s", diff)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("the refresh endpoint was called %d times, want 1", got)
+		}
+	})
+}
+
+// TestServer_handleGet_refreshCancelled verifies that a refresh abandoned because the agent
+// is shutting down (or the GET was cancelled) returns a plain error without an incident
+// warning, and is not recorded as a failure: a following GET tries the refresh again
+// instead of falling back on the previous attempt.
+func TestServer_handleGet_refreshCancelled(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newUnlockedServer(t)
+		const clientID = "Iv1.cancelled"
+		seedExpiredWithRefresh(t, c, clientID, time.Now().Add(24*time.Hour))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls atomic.Int32
+		setClientTransport(c, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				// The agent stops while the refresh is in flight.
+				cancel()
+				return nil, context.Canceled
+			}
+			body := `{"access_token":"new-access","refresh_token":"new-refresh","expires_in":28800,"refresh_token_expires_in":15897600}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		}))
+
+		got := c.handleGet(ctx, &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
+		if got.Warning != "" {
+			t.Fatalf("warning %q, want none for a cancelled refresh", got.Warning)
+		}
+		if !strings.Contains(got.Error, errMsgGet) {
+			t.Fatalf("error %q, want a plain get error", got.Error)
+		}
+
+		// The cancelled refresh was not recorded, so the next GET reuses the refresh token.
+		got = c.handleGet(t.Context(), &agentapi.Request{ProtocolVersion: 1, Command: agentapi.CommandGet, ClientID: clientID}, true)
+		if !got.OK || got.Warning != "" || got.Error != "" {
+			t.Fatalf("later GET: OK=%v warning=%q error=%q, want a refreshed token with no warning", got.OK, got.Warning, got.Error)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("the refresh endpoint was called %d times, want 2", got)
 		}
 	})
 }
 
 // TestServer_handleGet_concurrentRefreshFailureStoredMeanwhile verifies that when a refresh
 // fails but a valid token is stored meanwhile (by a writer that skips the refresh lock),
-// the GETs queued behind it receive that token with the incident warning, not silently.
+// the GETs queued behind it receive that token, and none of them is told about a security
+// incident: a GitHub error is not evidence about the refresh token.
 func TestServer_handleGet_concurrentRefreshFailureStoredMeanwhile(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -504,11 +635,11 @@ func TestServer_handleGet_concurrentRefreshFailureStoredMeanwhile(t *testing.T) 
 			t.Fatalf("the refresh endpoint was called %d times, want 1", got)
 		}
 		// The GET whose refresh failed falls back; the queued ones find the token stored
-		// meanwhile. All of them carry the warning.
+		// meanwhile. None of them carries a warning.
 		served := 0
 		for i, resp := range resps {
-			if resp.Warning != incidentWarning(clientID) {
-				t.Fatalf("GET %d: warning %q, want the incident warning", i, resp.Warning)
+			if resp.Warning != "" {
+				t.Fatalf("GET %d: warning %q, want none on a GitHub error", i, resp.Warning)
 			}
 			if resp.OK {
 				served++

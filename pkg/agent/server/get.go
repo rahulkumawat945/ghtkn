@@ -4,12 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
 	agentapi "github.com/suzuki-shunsuke/ghtkn-go-sdk/ghtkn/backend/agent"
 	"github.com/suzuki-shunsuke/ghtkn/pkg/agent/tokenstore"
+	"github.com/suzuki-shunsuke/go-github-device-flow/deviceflow"
 	"github.com/suzuki-shunsuke/slog-error/slogerr"
 )
+
+// badRefreshTokenError is the OAuth error code GitHub returns for a refresh token it
+// rejects, in the body of an HTTP 200 response. It is the only refresh failure that is a
+// possible incident signal (see refreshRejected).
+const badRefreshTokenError = "bad_refresh_token"
 
 // maxTokenLifetime is the longest a GitHub App user access token can be valid: GitHub
 // issues them for at most 8 hours. A minExpiration greater than this cannot be satisfied
@@ -92,9 +99,9 @@ func withWarning(resp *agentapi.Response, warning string) *agentapi.Response {
 	return resp
 }
 
-// incidentWarning is the message shown to the user when a refresh token that is still
-// within its expiration fails to refresh: a strong signal that the refresh token may
-// have leaked and been used elsewhere, or that the app's authorization was revoked.
+// incidentWarning is the message shown to the user when GitHub rejects a refresh token
+// that is still within its expiration: a strong signal that the refresh token may have
+// leaked and been used elsewhere, or that the app's authorization was revoked.
 func incidentWarning(clientID string) string {
 	return fmt.Sprintf("a still-valid refresh token failed to refresh for GitHub App %s. "+
 		"This can happen if the refresh token was leaked and used from elsewhere, or the app's "+
@@ -293,8 +300,10 @@ func (s *Server) refreshAccessToken(ctx context.Context, st *tokenstore.Store, c
 // access token, stores the result (which GitHub returns with a rotated refresh token),
 // and returns it. The caller must hold lock, the refresh lock for clientID. It returns a
 // nil response to fall back to the device flow when raw has no usable refresh token or the
-// exchange fails; see refreshFailed for the warning. A failure is recorded in lock so the
-// GETs queued behind it do not retry the same refresh token (see lockRefresh).
+// exchange fails; see refreshRejected for when the failure is a possible incident, and
+// refreshFailed for the warning. A failure other than a cancelled request is recorded in
+// lock so the GETs queued behind it do not retry the same refresh token (see
+// lockRefresh); only a rejected refresh token carries a warning.
 func (s *Server) exchangeRefreshToken(ctx context.Context, st *tokenstore.Store, lock *refreshLock, clientID string, raw json.RawMessage, minExpiration time.Duration) (*agentapi.Response, string) {
 	refreshToken := s.validRefreshToken(raw)
 	if refreshToken == "" {
@@ -302,12 +311,30 @@ func (s *Server) exchangeRefreshToken(ctx context.Context, st *tokenstore.Store,
 	}
 
 	//nolint:bodyclose // RefreshToken reads and closes the response body internally; it returns the decoded value.
-	newToken, _, _, err := s.client.RefreshToken(ctx, clientID, refreshToken)
+	newToken, resp, _, err := s.client.RefreshToken(ctx, clientID, refreshToken)
 	if err != nil {
-		// Fall back to the device flow, with the warning.
-		warning := s.refreshFailed(clientID, err)
-		lock.markFailed(refreshToken, warning)
-		return nil, warning
+		if ctx.Err() != nil {
+			// The agent is shutting down, or this GET was cancelled: the refresh was
+			// abandoned locally rather than rejected by GitHub, so the refresh token is
+			// still live. Return a plain error, with no incident warning and without
+			// recording a failure, so the next GET retries the refresh. A non-nil response
+			// also keeps handleGet from starting the device flow during shutdown.
+			s.logRefreshCancelled(clientID, err)
+			return &agentapi.Response{Error: fmt.Sprintf("%s: %s", errMsgGet, err)}, ""
+		}
+		if refreshRejected(newToken, resp) {
+			// Fall back to the device flow, with the warning.
+			warning := s.refreshFailed(clientID, err)
+			lock.markFailed(refreshToken, warning)
+			return nil, warning
+		}
+		// A GitHub or network failure (a non-200 response, a timeout), another OAuth
+		// error, or an unusable success body: fall back quietly. Record the failure
+		// without a warning, so the GETs queued behind it still do not retry the same
+		// refresh token, but they do not see a security incident either.
+		s.logTransientRefreshFailure(clientID, err)
+		lock.markFailed(refreshToken, "")
+		return nil, ""
 	}
 
 	fresh, err := s.encodeToken(newToken, true)
@@ -333,15 +360,47 @@ func (s *Server) exchangeRefreshToken(ctx context.Context, st *tokenstore.Store,
 	return tokenResponse(fresh), ""
 }
 
-// refreshFailed handles a failed refresh of a still-valid refresh token. No other GET in
-// this agent can have spent it (refreshes are serialized per client), so the failure is a
-// possible incident (leak or revocation): it is logged, and the warning to return to the
-// user is returned.
+// refreshRejected reports whether a failed refresh means GitHub rejected the refresh
+// token, the only failure that is a possible incident. GitHub reports a rejected refresh
+// token as HTTP 200 with an OAuth error body, so neither the returned error (which covers
+// every OAuth error code and transport failures alike) nor a nil response can tell them
+// apart: the HTTP status and the decoded error code are needed.
+func refreshRejected(newToken *deviceflow.AccessToken, resp *http.Response) bool {
+	if resp != nil && resp.StatusCode != http.StatusOK {
+		// GitHub itself failed, or answered with something other than a token response.
+		return false
+	}
+	return newToken != nil && newToken.Error == badRefreshTokenError
+}
+
+// refreshFailed handles a failed refresh of a still-valid refresh token that GitHub
+// rejected. No other GET in this agent can have spent it (refreshes are serialized per
+// client), so the failure is a possible incident (leak or revocation): it is logged, and
+// the warning to return to the user is returned.
 func (s *Server) refreshFailed(clientID string, err error) string {
 	if s.logger != nil {
 		slogerr.WithError(s.logger, err).Error("a still-valid refresh token failed to refresh; possible incident", "client_id", clientID)
 	}
 	return incidentWarning(clientID)
+}
+
+// logTransientRefreshFailure logs a refresh failure that is not an incident signal (a
+// GitHub 5xx error, a timeout, another OAuth error, an unusable response) at WARN, so a
+// GitHub outage does not read like a security incident in the log. Only the error is
+// logged; no token or response body.
+func (s *Server) logTransientRefreshFailure(clientID string, err error) {
+	if s.logger != nil {
+		slogerr.WithError(s.logger, err).Warn("a refresh of the access token failed; falling back to the device flow", "client_id", clientID)
+	}
+}
+
+// logRefreshCancelled logs a refresh abandoned because the agent is shutting down or the
+// GET was cancelled. It is not a failure of the refresh token, so it is logged apart from
+// the transient failures and no failure is recorded.
+func (s *Server) logRefreshCancelled(clientID string, err error) {
+	if s.logger != nil {
+		slogerr.WithError(s.logger, err).Warn("a refresh of the access token was cancelled", "client_id", clientID)
+	}
 }
 
 // dropStaleAfterFailedStore best-effort discards the cached token for clientID after a

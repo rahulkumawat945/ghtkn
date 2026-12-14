@@ -79,7 +79,7 @@ ghtkn also narrows the window in which even that is possible (see [Refreshing to
 
 ### A suspected leak is reported
 
-When a refresh token that is still within its expiration fails to refresh, the agent returns an incident warning that the client shows to you, instead of silently asking you to log in again.
+When GitHub rejects a refresh token that is still within its expiration, the agent returns an incident warning that the client shows to you, instead of silently asking you to log in again. A GitHub outage or a network timeout does not raise it.
 
 ### Your tools can share the token
 
